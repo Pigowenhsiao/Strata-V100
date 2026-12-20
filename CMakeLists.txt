@@ -7,7 +7,7 @@
 # CUDA builds require compute capability 7.0 or newer.  Optional kernels with newer ISA requirements are
 # selected below so a binary never contains instructions its target GPU cannot execute.
 cmake_minimum_required(VERSION 3.24)
-project(strata VERSION 0.1.45.12 LANGUAGES CXX)
+project(strata VERSION 0.1.45.15 LANGUAGES CXX)
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -55,6 +55,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
+# -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (include/strata/core/geometries/<name>.hpp;
+# default flash_next, which adds no flag).  Must run before any target is declared.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)
 # AMD gfx906 (MI50, wave64): the same .cu sources compiled as HIP through the gfx906 compat layer.  The CUDA runtime and
 # cuBLAS names are mapped by the headers in include/strata/platform/hip_compat/, which go first on the include path,
 # and CUDA::cudart / CUDA::cublas become aliases of HIP's targets, so every CUDA target below stays as it is.  This is
@@ -114,6 +117,10 @@ option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
+option(STRATA_BUILD_HY4 "Build the Hy4-Flash CUDA engine" OFF)
+if(STRATA_BUILD_HY4 AND (NOT STRATA_ENABLE_CUDA OR NOT STRATA_NATIVE_EXPERTS))
+  message(FATAL_ERROR "STRATA_BUILD_HY4 requires STRATA_ENABLE_CUDA and STRATA_NATIVE_EXPERTS")
+endif()
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
   enable_testing()
@@ -303,6 +310,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(prefill_plan_test tests/program/prefill_plan_test.cpp)
   target_include_directories(prefill_plan_test PRIVATE include)
   add_test(NAME prefill_plan_test COMMAND prefill_plan_test)
+
+  add_executable(terminal_draft_kv_test tests/program/terminal_draft_kv_test.cpp)
+  target_include_directories(terminal_draft_kv_test PRIVATE include)
+  add_test(NAME terminal_draft_kv_test COMMAND terminal_draft_kv_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
@@ -567,11 +578,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+    # --dflash2: the DFlash2 block drafter (include/strata/core/dflash2.hpp).  It is a .cu with cuBLAS (its
+    # projections are fp16 GEMMs), so it lives in this CUDA-enabled target and brings the BLAS target with it.
+    src/core/dflash2.cu
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp
     src/core/conversation_disk.cpp src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp
     src/core/conversation_file.cpp src/core/peer_experts.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  target_link_libraries(strata_engine PUBLIC strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target}
+    ${_strata_gpu_blas_target})
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(host_graph_launch_test tests/core/host_graph_launch_test.cu)
     target_include_directories(host_graph_launch_test PRIVATE include)
@@ -696,6 +711,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME expert_cache_slot_guard_test COMMAND expert_cache_slot_guard_test)
     set_tests_properties(expert_cache_slot_guard_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    # The draft residual must preserve values above FP16 range before final normalization.
+    add_executable(dflash2_overflow_test tests/core/dflash2_overflow_test.cu)
+    target_link_libraries(dflash2_overflow_test PRIVATE strata_engine)
+    add_test(NAME dflash2_overflow_test COMMAND dflash2_overflow_test)
+    set_tests_properties(dflash2_overflow_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # The block attention has one writer per output dimension: the keys are split over the block's
+    # warps, so a value pass that let each warp store its own partial sum to the same output is a
+    # race that survives as one warp's mixture.  The private attn_kernel is launched the way the
+    # backend launches it and every row is checked against a CPU double softmax - ring wrap, the
+    # strict 2048 window bound, GQA, head_dim 8..256 (no device: 77).
+    add_executable(dflash2_attention_test tests/core/dflash2_attention_test.cu)
+    target_link_libraries(dflash2_attention_test PRIVATE strata_engine)
+    add_test(NAME dflash2_attention_test COMMAND dflash2_attention_test)
+    set_tests_properties(dflash2_attention_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   if(STRATA_BUILD_CONVERSATION_TESTS)
     add_executable(conversation_snapshot_test src/core/conversation_snapshot_test.cpp)
     target_link_libraries(conversation_snapshot_test PRIVATE strata_engine)
@@ -766,6 +797,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(prefill_qsa_geometry_test tests/prefill/prefill_qsa_geometry_test.cpp)
+    target_include_directories(prefill_qsa_geometry_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(prefill_qsa_geometry_test PRIVATE strata_prefill CUDA::cudart)
+    add_test(NAME prefill_qsa_geometry_test COMMAND prefill_qsa_geometry_test)
+    set_tests_properties(prefill_qsa_geometry_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
     # the GDN prompt recurrence: the fast four-accumulator chain split (STRATA_GDN_REC_FAST=1) against the baseline
     # pipelined kernel on the same bounded inputs (exit 77 without a CUDA device)
     add_executable(prefill_gdn_parity tests/cuda/prefill_gdn_parity.cpp)
@@ -802,6 +839,29 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
   target_link_libraries(strata PRIVATE strata_qwen35)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
+
+  # Hy4 has its own MLA, router and Engram. Keep the Qwen execution paths unchanged.
+  if(STRATA_BUILD_HY4)
+    add_library(strata_hy4_kernels STATIC src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp
+                src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+    target_include_directories(strata_hy4_kernels PRIVATE include third_party/ggml)
+    target_link_libraries(strata_hy4_kernels PUBLIC strata_kernels_cpu ${_strata_gpu_runtime_target})
+    target_compile_definitions(strata_hy4_kernels PRIVATE MAYA_DS4_IQ_ONLY)
+    add_executable(strata-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_tp.cpp
+                             src/hy4/hy4_dfly.cu)
+    target_include_directories(strata-hy4 PRIVATE include src/mm3)
+    target_link_libraries(strata-hy4 PRIVATE strata_hy4_kernels ${_strata_gpu_blas_target})
+    if(STRATA_BUILD_TESTS)
+      add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
+      add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+      add_executable(hy4_kernels_test tests/hy4_kernels_test.cu)
+      target_link_libraries(hy4_kernels_test PRIVATE strata_hy4_kernels)
+      add_test(NAME hy4_kernels_test COMMAND hy4_kernels_test)
+      add_executable(hy4_experts_test tests/hy4_experts_test.cu)
+      target_link_libraries(hy4_experts_test PRIVATE strata_hy4_kernels)
+      add_test(NAME hy4_experts_test COMMAND hy4_experts_test)
+    endif()
+  endif()
 
   if(STRATA_ENABLE_HIP)
     enable_testing()
@@ -1122,6 +1182,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(fused_gr_bench src/kernels/fused_gr_bench.cpp)
   target_include_directories(fused_gr_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(fused_gr_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(hc_graph_bench src/kernels/hc_graph_bench.cpp)
+  add_executable(mmvq_graph_bench src/kernels/mmvq_graph_bench.cpp)
+  target_include_directories(mmvq_graph_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(mmvq_graph_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  target_include_directories(hc_graph_bench PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(hc_graph_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   # STRATA_ROUTE_RESIDENT's swap, serial vs warp: the bench holds the pre-port serial kernel (so it is compiled as
   # CUDA, the one device-code file among the .cpp benches) and times the two forms on the same input in one run.
   # The chain modes above call the plain top-10 on a fully resident table, so they never reach the swap; this does.
@@ -1578,6 +1644,46 @@ endif()
 set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_strata_avxvnni})
 find_package(Threads REQUIRED)
 target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
+
+option(STRATA_INKLING2 "Build the CUDA Inkling 2 Mini engine" OFF)
+if(STRATA_INKLING2)
+  if(NOT STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+    message(FATAL_ERROR "STRATA_INKLING2 requires the NVIDIA CUDA backend")
+  endif()
+  add_library(strata_ik2_kernels STATIC src/ik2/ik2_kernels.cu)
+  target_include_directories(strata_ik2_kernels PUBLIC src/ik2)
+  target_link_libraries(strata_ik2_kernels PUBLIC CUDA::cudart)
+  add_executable(strata-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp)
+  target_include_directories(strata-ik2 PRIVATE include)
+  target_link_libraries(strata-ik2 PRIVATE strata_ik2_kernels CUDA::cublas Threads::Threads)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    find_package(OpenMP QUIET COMPONENTS CXX)
+    if(OpenMP_CXX_FOUND)
+      target_sources(strata-ik2 PRIVATE src/ik2/ik2_cpu_deep.cpp)
+      set_source_files_properties(src/ik2/ik2_cpu_deep.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+      target_compile_definitions(strata-ik2 PRIVATE IK2_HOST_AVX2=1)
+      target_link_libraries(strata-ik2 PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+  endif()
+  # the upstream Inkling 2 path (GGUF architecture inkling2), a second, separately tuned engine
+  add_library(strata_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_compat.cpp
+                             src/inkling2/inkling2_quant_compat.cpp)
+  target_include_directories(strata_inkling2 PUBLIC include PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} src/inkling2)
+  target_link_libraries(strata_inkling2 PRIVATE strata_prefill strata_kernels strata_warnings
+                                             strata_ik2_kernels CUDA::cudart CUDA::cublas)
+  # Its host expert pool (STRATA_INKLING2_CPU_POOL) needs a CPU SITU expert path, which this tree's CPU lane
+  # does not have: its NativeFmt applies the gated activation to g only, and SITU also scales u through a tanh.
+  # The pool is therefore not built here and the engine refuses a model whose experts do not fit in VRAM
+  # (docs/INKLING2_V100.md).
+  add_executable(strata-inkling2 src/inkling2/inkling2_main.cpp)
+  target_link_libraries(strata-inkling2 PRIVATE strata_inkling2 CUDA::cudart)
+
+  if(STRATA_BUILD_TESTS)
+    add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
+    target_link_libraries(ik2_kernels_test PRIVATE strata_ik2_kernels)
+    add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
+  endif()
+endif()
 
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #

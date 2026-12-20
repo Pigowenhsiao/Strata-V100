@@ -26,12 +26,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
 
 
 # ------------------------------------------------------------------------------------------------ template
+class _GenerationExtension(jinja2.ext.Extension):
+    """No-op Jinja2 `{% generation %}...{% endgeneration %}` tag used by HuggingFace chat templates (Qwen4-35B-A3B):
+    the tag only marks the assistant tokens for `return_assistant_tokens_mask`, which inference does not use."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
+
+
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
@@ -47,10 +58,13 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=["jinja2.ext.loopcontrols", _GenerationExtension])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
+        self.inkling = "<|content_model_end_sampling|>" in self.source
+        self.hy4 = bool(re.search(r"set HYTK\s*=", self.source) and "reasoning_mode_token" in self.source)
         self.template = env.from_string(self.source)
         self.caps = self._detect_caps()
 
@@ -62,6 +76,10 @@ class ChatTemplate:
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
                                                       and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+        if self.hy4:
+            effort = kwargs.get("reasoning_effort")
+            off = kwargs.get("enable_thinking") is False or effort in ("none", "off", "no_think")
+            kwargs["reasoning_effort"] = "no_think" if off else "high"
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -91,6 +109,14 @@ class ChatTemplate:
             replies = [f"strata_caps_result_{i}" for i in range(count)]
             messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
             prompt = render(messages, tools)
+            if self.inkling:
+                bodies = re.findall(r"<\|content_invoke_tool_json\|>(.*?)<\|end_message\|>", prompt, re.S)
+                try:
+                    parsed = [json.loads(body) for body in bodies]
+                except ValueError:
+                    return False
+                return parsed == [{"name": call["name"], "args": call["arguments"]} for call in calls] \
+                    and all(reply in prompt for reply in replies)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -104,8 +130,9 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
+        tool_marks = ("tool_declare", "<|content_xml|>") if self.inkling else ("<tool_call>", "<function=")
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+                                      ("strata_caps_call_0", "strata_caps_description", *tool_marks)),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -564,7 +591,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
+            # thinking off drops the effort, never a `preserve_thinking` given before it: with it lost the history's
+            # reasoning left the prompt, so every thinking on / off switch read the conversation again (cache miss)
+            keep = kwargs.get("preserve_thinking") is True
             kwargs = {"enable_thinking": False}
+            if keep:
+                kwargs["preserve_thinking"] = True
         elif k == "reasoning_effort" and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
         elif k == "preserve_thinking" and v is True:
@@ -1482,3 +1514,54 @@ class OutputParser:
         self._reset_scan()
         self.state, self.lead = "content", True
         return [Event("tool_call", call=call)]
+
+
+class InklingOutputParser(OutputParser):
+    """Read Inkling's typed segments. Each delimiter is one vocabulary token."""
+
+    def __init__(self, *, tools: list[dict] | None = None):
+        super().__init__(thinking=False, tools=tools)
+        self.segment = "text"
+
+    def feed(self, delta: str) -> list[Event]:
+        if delta == "<|content_thinking|>":
+            self.segment, self.state = "text", "reasoning"
+            return []
+        if delta in ("<|content_text|>", "<|content_tool_error|>", "<|content_invoke_tool_text|>"):
+            self.segment, self.state = "text", "content"
+            return []
+        if delta == "<|message_model|>":
+            self.segment = "name"
+            return []
+        if delta == "<|content_invoke_tool_json|>":
+            self.segment, self.state, self.buf = "call", "content", ""
+            return []
+        if delta in ("<|end_message|>", "<|content_model_end_sampling|>"):
+            events = self._inkling_call() if self.segment == "call" else []
+            self.segment, self.state = "between", "content"
+            return events
+        if self.segment == "call":
+            self.buf += delta
+            return []
+        return [Event(self.state, delta)] if self.segment == "text" and delta else []
+
+    def _inkling_call(self) -> list[Event]:
+        body, self.buf = self.buf, ""
+        try:
+            value = json.loads(body)
+        except ValueError:
+            value = None
+        if isinstance(value, dict):
+            name, args = value.get("name"), value.get("args")
+            if isinstance(name, str) and name in self.schemas and isinstance(args, dict):
+                return [Event("tool_call", call=ToolCall(name=name, arguments=args))]
+        return [Event("content", body)] if body else []
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        if self.segment == "call":
+            self.segment = "between"
+            if reason in (None, "stop"):
+                return self._inkling_call()
+            body, self.buf = self.buf, ""
+            return [Event("content", body)] if body else []
+        return []

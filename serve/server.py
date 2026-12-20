@@ -60,7 +60,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+from serve.frontend import (THINK_END, ChatTemplate, Event, InklingOutputParser, OutputParser, anthropic_to_messages,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             strip_reasoning, tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
@@ -3828,8 +3828,15 @@ class Service:
         self.tool_call_recovery = False                   # opt-in: tool calls in forms next to the template's
         self.images = None                                # serve/images.py's ImageGen when the config has "images"
         self.restore_after_load = None                    # a session file an image job saved before it unloaded
-        self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
-                            tokenizer.encode("<|endoftext|>", parse_special=True))
+        if getattr(template, "inkling", False):
+            # The Qwen stop marker decomposes into ordinary Inkling tokens such as "_".
+            special = getattr(tokenizer, "special_tokens", {})
+            self.stop_ids = {special[m] for m in ("<|content_model_end_sampling|>", "<|endoftext|>") if m in special}
+        elif getattr(tokenizer, "pre", None) == "hy_v4":
+            self.stop_ids = {tokenizer.special_ids["eos"]}
+        else:
+            self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
+                                tokenizer.encode("<|endoftext|>", parse_special=True))
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -4853,6 +4860,8 @@ class Service:
         writes it once the thinking is over."""
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
+        if force and getattr(self.template, "inkling", False):
+            raise ValueError("Inkling supports automatic tool calls, not a forced tool_choice")
         self.req_ctx.pending = None
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
@@ -4938,7 +4947,10 @@ class Service:
                                 "image_counts": image_counts}
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
-        return ids, kwargs.get("enable_thinking", True) is not False, max_new
+        thinking = kwargs.get("enable_thinking", True) is not False
+        if self.template.hy4 and kwargs.get("reasoning_effort") in ("none", "off", "no_think"):
+            thinking = False
+        return ids, thinking, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -5207,7 +5219,9 @@ class Service:
             {"role": "user", "content": "\u0000warm"}
         marked, marked_tools, changed = mark_think_literals(messages + [dummy], ctx["tools"], self.literals)
         prompt = self.render_history(marked, marked_tools, ctx["kwargs"])
-        prompt = prompt[:prompt.rindex("<|im_start|>")]      # the dummy turn is the last one: drop it entirely
+        marker = ("<|message_tool|>" if reply.get("tool_calls") else "<|message_user|>") \
+            if getattr(self.template, "inkling", False) else "<|im_start|>"
+        prompt = prompt[:prompt.rindex(marker)]             # drop the last dummy turn
         ids = self._encode_rendered(prompt, changed)
         if ctx.get("image_counts") is not None:              # the history's images, as the request expanded them
             ids = self._expand_images(ids, ctx["image_counts"])
@@ -5287,7 +5301,9 @@ class Service:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery)
+        parser = (InklingOutputParser(tools=tools)
+                  if getattr(self.template, "inkling", False)
+                  else OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -8312,6 +8328,11 @@ def check_request_sampling(req) -> None:
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
+    # the control vector's switch: true or false only.  Any other type ("false", 0, 1, {}) used to replace the
+    # configured default in run()'s merge and projection_key dropped it, so the engine ran with its own default: ON
+    proj = (req or {}).get("experimental_speed_projection")
+    if proj is not None and not isinstance(proj, bool):
+        raise ValueError("experimental_speed_projection: true or false")
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True)):
@@ -8513,6 +8534,8 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                                                           config_bytes, launch_args)
     if "batch_telemetry" in cfg and type(cfg["batch_telemetry"]) is not bool:
         ap.error("batch_telemetry must be true or false")
+    if "allow_no_api_key" in cfg and type(cfg["allow_no_api_key"]) is not bool:
+        ap.error("allow_no_api_key must be true or false")
     try:
         ready_path = ready_file.preflight(a.ready_file) if a.ready_file else None
     except ValueError as e:
@@ -8558,8 +8581,9 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
     except ValueError as e:
         print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
         return 2
-    if a.host not in ("127.0.0.1", "localhost", "::1") and not preflight_api_key:
-        print("[strata] a non-loopback bind requires an inference API key", file=sys.stderr, flush=True)
+    if a.host not in ("127.0.0.1", "localhost", "::1") and not preflight_api_key and cfg.get("allow_no_api_key") is not True:
+        print("[strata] a non-loopback bind requires an inference API key "
+              "(or \"allow_no_api_key\": true in the config)", file=sys.stderr, flush=True)
         return 2
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
@@ -8579,7 +8603,11 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+        meta_path = tpath / "tokenizer.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        pre = meta.get("pre", "qwen35")
+        aliases = ({int(i): text for i, text in meta.get("aliases", {}).items()} if pre == "hy_v4" else None)
+        tok = ST.Tokenizer(tokens, merges, types, pre=pre, special_ids=meta.get("special_ids"), aliases=aliases)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")

@@ -2,12 +2,208 @@
 
 Upstream Strata's ready-made engine and support matrix start at compute capability 7.5 (RTX 20).
 A V100 (7.0) runs the same engine compiled for it. This fork publishes a Linux x86-64
-CUDA 12.8 `sm_70` engine in [release v0.1.45.12](https://github.com/jmnargi/Strata-V100/releases/tag/v0.1.45.12).
+CUDA 12.8 `sm_70` engine in [release v0.1.45.15](https://github.com/jmnargi/Strata-V100/releases/tag/v0.1.45.15).
+That release also carries a `q4_lite` build of the same source for Qwen4-35B-A3B; the default archive is the
+Flash-Next engine and is unchanged.
 It is community-tested, not an upstream-supported build. The binary needs an AVX2 CPU
 and the CUDA 12 runtime libraries; it does not include models, the server or the vision encoder.
 It also needs glibc 2.38 or newer and libstdc++ with `GLIBCXX_3.4.32`.
 Build from source for other platforms or a mix of GPU architectures. The measurements
 below state their hardware and do not establish performance on every V100 system.
+
+For the separate Inkling 2 Mini Q4 engine, see [Inkling 2 Mini on two V100s](INKLING2_V100.md).
+
+For Qwen4-35B-A3B (the `q4_lite` shape), see [Qwen4-35B-A3B on a Tesla V100](QWEN4_35B_A3B_V100.md): build
+with `-DSTRATA_GEOMETRY=q4_lite` and serve the Unsloth UD-Q4_K_S GGUF after a one-time conversion. On one
+V100 at PCIe 3.0 x4 it decodes chat at 58.5 tok/s and reads 3.2K/12.7K prompts at 167.9/222.8 tok/s. The
+page has the recipe, the measured table, and the current limit (the batched prompt path is not correct at
+this shape yet, so prompts are read through the decode windows).
+
+## Hy4-Flash Maya-S
+
+Hy4-Flash uses a separate, opt-in `strata-hy4` CUDA engine. It does not change
+the Qwen engine or its V100 settings. The Hy4 engine and its Volta tensor-core
+expert kernels come from [Project Maya](https://github.com/mw00/project-maya/tree/7a18c827ff9daeafba43244346548a66367482b5).
+
+```sh
+cmake -S . -B build-hy4 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_HY4=ON -DCMAKE_CUDA_ARCHITECTURES=70
+cmake --build build-hy4 --target strata-hy4
+python tools/hy4/pack_gguf.py --model /path/to/Maya-S
+```
+
+Keep both Maya-S GGUF shards in that folder. The pack indexes the weights in
+place instead of copying them; the 63 GB Engram table stays on the SSD.
+To serve text through Strata's API, save this configuration with absolute paths:
+
+```json
+{
+  "exe": "/path/to/strata-v100/build-hy4/strata-hy4",
+  "args": ["--pack", "/path/to/Maya-S/maya-hy4", "--gpus", "0,1",
+           "--tp", "0", "--max-context", "32768", "--kv", "q8", "--vision", "off"],
+  "tokenizer": "/path/to/Maya-S/maya-hy4/tokenizer",
+  "model_name": "hy4-flash-maya-s"
+}
+```
+
+Start it with `python -m serve.server --engine strata --config hy4.json --port 8091`.
+Use the Hy4 engine's own options, not the Qwen engine's `--spec`, KV or pipeline
+flags. The Maya-S DFlash2 file is not used by this engine.
+
+On two V100 PCIe 16 GB cards at 32K context, layer split loaded in 27.5 s
+with 29% of routed experts in VRAM. A 192-token code review decoded at
+7.9–9.8 tok/s without drafting and 11.0–11.3 tok/s with MTP (`--draft 4`,
+265/344 drafts accepted). These are two requests per mode, not a general
+throughput claim. Forced tensor parallel needed 27.93 GB per card even
+with Q8 KV and did not fit.
+
+For MTP, pass `--mtp /path/to/Hy4-Flash-mtp-BF16.gguf` to the packer and
+add `"--mtp", "--draft", "4"` to the engine arguments. This is Tencent's
+separate MTP GGUF, not the `.dfly2` file in the Maya-S folder.
+
+**Place hot experts first.** Add `--profile-out /path/to/hy4-routes.bin` to
+the engine arguments and run representative requests. Then restart with
+`--profile /path/to/hy4-routes.bin`. To keep learning from subsequent
+requests, pass both flags with the same path after the first run. Use a
+separate profile per quant. This is Project Maya's placement mechanism:
+it ranks experts per layer by routes seen, without changing the router.
+On two coding prompts excluded from a small calibration, the same 4,059
+VRAM slots hit 47–51% of routes instead of 22–23% with expert-ID placement.
+
+At 32K on two V100-16GB cards, `--kv q8` stored the 512-value MLA latent in int8
+with FP16 scales and kept the 64 rotary values in FP16. Compared to FP16
+rows, it reduced the trunk cache and index from 1.30 to 0.73 GB and
+raised the resident expert count from 4,059 to 4,264 with MTP and a
+4,096-token prompt chunk. This changes the cache precision and can change
+generated tokens.
+
+For short coding turns on these cards, try `--chunk 1024` with int8 KV,
+MTP and a local route profile. On two held-out 192-token coding replies,
+it held 7,339 experts, hit 70–74% of routes and decoded at 19.5–23.4 tok/s.
+With [Basalt's Hy4 ranking](https://github.com/jesdga95/basalt/blob/8a5aa45a51a88455afcb0d58cafccc69f96b4e5b/data/profiles/hy4flash-42x512.prof)
+at the same settings, decode was 17.8–19.6 tok/s. The smaller chunk trades
+long-prompt speed for residency: using Basalt's ranking, a single
+6,220-token source review read at 81 tok/s with 1,024-token chunks versus
+233 tok/s with 4,096. Keep 4,096 for long reads. These runs did not use
+Basalt's per-layer slot weighting or temporary expert-slot borrowing.
+
+**Tuning the expert kernels.** The grouped expert GEMM takes the tensor-core path on sm_70 (`MAYA_DS4_NO_TC=1` is 25 % slower: 390 against 520 tok/s). `DS4_IQ_TC_RM=2` (a block's rows 2 x 64 for sets whose busiest expert has more than 64 rows) reads the 6,220-token review at **537-540 tok/s** against 520 and leaves decode at 46.2. `MAYA_DS4_NO_LIGHT=1` (540), `DS4_IQ_RP=4`, `DS4_IQ_AHEAD=1`, `MAYA_DS4_PREFILL_FUSED=1`, `MAYA_DS4_IQ_PERSIST=1` and `MAYA_DS4_EXPERT_MMQ=1` measured 520-521, i.e. nothing; `HY4_GEMV_OLD=1` is 46.2 tok/s decode. DFly2 with the bias holds 40 % of the experts (8,487 slots) but decodes at 41.6-44.3 tok/s against MTP's 46.3, its drafts costing 8.6-11.3 ms a round.
+
+**What the two numbers stop at.** One x16 card alone reads the review at 241 tok/s and decodes at 22.0 (residency 4 %), so the layer split is worth 2.2x and 2.1x. The two cards read 6,220 tokens in 11.6 s, 5.1 TFLOP/s of the 59 TFLOP the sparse expert GEMMs need, and decodes 3.1 tokens a 61 ms window. The cards take turns by layer, so one is idle while the other computes. Going past this needs one of:
+- alternating layer assignment (layer i on card i % 2) with two micro-batches offset by one layer, both cards
+  computing at once. Alternating alone, without the second micro-batch, was built and measured: 4,264 slots
+  (20 %), 290 tok/s read and 35.6 tok/s decode, against 7,011 / 538 / 46.3 for the contiguous split, because two
+  GPUs that each hold every other layer cannot pack their expert sets as tightly and pay a peer copy per layer.
+  A pipeline would need per-GPU independent slot counts first;
+- expert parallel (each layer's experts split by card, dense weights replicated on both): 6 GB of dense + 10 GB of experts a card fits in 16 GB, every layer uses both cards, about 2x, but the members need the partial expert plan the TP path refuses today.
+
+**Borrow prompt scratch:** set `HY4_SCRATCH_BORROW=1` and
+`HY4_SCRATCH_BORROW_CHUNK=4096` with `--chunk 1024` on a layer split.
+Long prompts temporarily make room by lending expert slots; the engine
+reloads the displaced experts before decode. On the same 6,220-token
+review and local routing profile, fixed 1,024 took 80.2 s, borrowing 50.1 s,
+and fixed 4,096 took 26.5 s (one run each, not interleaved).
+
+**Bias the picks toward the experts in VRAM.** `--route-resident <bonus>`
+adds `bonus` (in probability) to an expert's router score when that expert
+has a VRAM slot, before the top 16 are taken; the weights stay the expert's
+own sigmoid, so an expert the bonus brings in is used with its smaller
+weight. `0` is the default and the model's own routing; any other value
+changes which experts compute and therefore the output. The expert profile
+(`--profile`) still decides which experts get the slots; the bias decides
+how often they are picked.
+
+On two V100-16GB cards at 32K, int8 KV, `--chunk 1024`, a two-prompt local profile
+and MTP (`--draft 4`), the same 192-token coding reply, warm, interleaved:
+
+|`--route-resident`|decode|a verify round|CPU lane|
+|---:|---:|---:|---:|
+|0|17.0–18.0 tok/s|190–202 ms|57.0 % (without MTP)|
+|0.04|26.0–26.7 tok/s|131–134 ms|23.1 % (without MTP)|
+|0.08|29.9 tok/s|115 ms|—|
+|0.15|38.2 tok/s|87 ms|—|
+|0.30|43.5 tok/s|76 ms|—|
+
+A 6,220-token source review at `--chunk 4096` read at 115 tok/s with the
+bias off, 369 tok/s at 0.15 and 467 tok/s at 0.30, because the prompt
+chunks stream 15,198 experts instead of 33,267. `--reserve-gb 0.35` with
+the bias at 0.04 held 7,298 slots (35 %) and decoded at 28.2 tok/s; that
+leaves 0.35 GB free a card, so it was measured but not made a default.
+
+Quality: four short prompts (arithmetic, a capital, an explanation, a
+definition) and the 192-token code reply were generated at 0 and at 0.30.
+All were correct, with the same answer or slightly shorter wording at 0.30.
+That is a smoke check, not a quality benchmark: a large bonus turns the
+router into "prefer a resident expert" even where the model ranked a
+CPU-lane one much higher, so start at 0.04–0.15 and compare outputs there.
+`--profile-out` now writes the profile at the end of a `--mtp` run too.
+
+**Drop the tail's CPU-lane picks:** `--route-skip R` gives weight 0 to a
+pick ranked R or lower that is on the CPU lane, so neither the lane nor a
+streamed chunk runs it (the sum is not renormalised). It is off by default
+(0) and changes the output. On the same cards at `--route-resident 0.15`, a
+192-token reply's verify round went from 83.6 ms at 0 to 79.3 ms at 7 and
+67–82 ms at 5, i.e. 39.8 tok/s without it against 40.3 (7) and 36.2–43.8
+(5) with it: run-to-run noise, not an established gain, because the bias
+has already moved the traffic to the resident experts. The four smoke
+prompts above stayed correct at 7. Keep it for machines whose lane share
+is high (no profile, or a small VRAM budget).
+
+**Per-layer slot weighting was tried and dropped.** Allocating the same
+total slots by each layer's profile counts (Basalt's `layer_slots` idea)
+read a two-prompt profile as nearly flat, fit 6,847 slots against 7,011
+uniform because the uneven counts pack worse across the layer split, and
+measured no decode gain (33.8–39.1 against 36.6–38.3 tok/s). A longer,
+harness-specific trace may change that; the uniform plan stays.
+
+**Two I/O experiments did not pay.** Engram rows are random 4 KB pages of
+a 63.5 GB table, so each first touch pulls in the kernel's readahead
+window; `MADV_RANDOM` on the table's range measured 47.94 against 47.92
+tok/s over 320 tokens, with 0 MB read from the NVMe in either run (the hot
+pages stay cached after the first pass), so it was reverted. The
+copy/sets pipeline above first trapped (`SIGILL`) because its send lambda
+fell off the end after `CK(...)` (a bool-returning lambda with no
+`return true`); an explicit return fixed it, and six runs then agreed to
+0.1 s.
+
+**The MTP window is 3 drafts, not 4.** With the bias on, the window size
+trades acceptance against expert work per round: every draft row is a full
+row of the verify forward and re-runs 16 experts a layer. On the same cards, a
+192-token reply, warm, interleaved: `--draft 3` 41.9 / 41.8 tok/s at
+`--route-resident 0.15` and 46.3 / 46.3 at 0.30 (verify 73 / 61 ms, 3.3 /
+3.1 tokens a round); `--draft 4` 39.7 / 39.7 and 45.7 / 45.8 (verify 84 /
+72 ms, 3.6 tokens a round); `--draft 2` 39.6 (62 ms, 2.6); `--draft 6`
+36.9 (106 ms, 4.3). `--draft 3` is the setting to use with the bias; 5 %
+more at 0.15, equal at 0.30. `--draft-floor` 0.2/0.6 and `HY4_MTP_EAGER=1`
+measured 36.2/39.9/39.4 tok/s against 39.8, i.e. nothing.
+
+`--route-skip-draft R` (the tail skip on the speculative rows only, row 0
+the real token) is also neutral here: 39.6 (6) and 39.4 (8) against 39.8
+(off), 31.2 (4, one noisy run). It is off by default.
+
+**A bigger prompt chunk is slower once the bias is on.** At
+`--route-resident 0.30`, the 6,220-token review read at 483 tok/s with
+`--chunk 4096` and at 302 / 382 tok/s with `--chunk 8192`; the larger
+chunk held fewer experts (20,783 streamed against 15,198) and the window
+after it ran at 370 ms against 79 ms. `--chunk 1024` with
+`HY4_SCRATCH_BORROW=1 HY4_SCRATCH_BORROW_CHUNK=4096` reads the same
+prompt at **521.0 tok/s** (10,376 streamed, two runs within 0.1 s), and
+keeps the higher residency for decode. The streamed passes now run in two
+halves over the same pinned and device staging, the next half's copy on a
+side stream while this half's sets run, and the host fills the next half's
+bounce while the sets run: 490.9 → 506.5 tok/s for the bounce overlap and
+506.5 → 521.0 for the copy/sets overlap, with chunk 4096 at 483 (467
+before). 2.7 s of the read is still the bounce copies themselves.
+`HY4_STAGE2=0` keeps the serial passes. `--reserve-gb 0.35`
+with `--chunk 4096` fails in the warm-up (`the light sets' scratch
+(64 MB) failed`): keep at least 0.75 GB a card there.
+
+**DFly2:** pass `--dfly /path/to/Hy4-Flash-Maya-S-drafter.dfly2 --draft 5`
+instead of `--mtp`. This is opt-in and uses layer split. It used 0.97 GB
+on the head GPU and left room for 8,897 experts, against 7,339 with MTP.
+On one fresh 192-token coding reply at 32K with int8 KV, DFly2 and both
+plain controls emitted identical tokens. DFly2 accepted 122 of 199 drafts
+and decoded at 22.4 tok/s against 21.0–22.5 tok/s without drafting; no
+consistent decode improvement is established.
 
 ## Two cards, one request: what the layer split costs (2026-11-18)
 
@@ -17,7 +213,7 @@ cards - a card holds a slice of each expert's FF width, of the K/V by position, 
 output head - and sums the partials between cards as fp16 pairs with GPU threads inside the
 window's CUDA graph. Strata splits **by layer**, so for one request the cards take turns.
 
-That difference, not the kernels, is the whole gap. `nsys` on this rig's daily service
+That difference, not the kernels, is the whole gap. `nsys` on the published service
 (UD-IQ3_XXS, `--layer-split 16`, `--pipeline-windows 2`, a 1,024-token prompt and 256 decoded
 tokens) sums to 3,614 ms of GPU work in a 3,147 ms decode: the two stages overlap by about
 15 %, and each card is idle most of the window.
@@ -44,20 +240,20 @@ few percent of kernel time is what that work can buy until the split changes.
 sfnx's other portable findings, and what this fork already has: n-gram (suffix) drafts of
 3-15 tokens - `--suffix-draft` is on by default here and `--lookup-chain K` extends it past
 the MTP's own drafts; a 4-bit draft layer for fewer bytes per draft step - `--mtp-q4`;
-prompt chunks of 4,096-8,192 rows - this rig runs 8,192 (`prefill_cap=8192`); the n-gram
-table on disk - this rig maps it (`--ple-io mmap`). Its MTP draft experts are Q4_0 and it
-measures 63 % draft acceptance against 59 % for the Q2_0 build this rig uses
-(`/mnt/strata-models/mtp/rt`, `tools/mtp_pack.py --experts q4_0` is that comparison arm).
+prompt chunks of 4,096-8,192 rows - the reference build runs 8,192 (`prefill_cap=8192`); the n-gram
+table on disk - that profile maps it (`--ple-io mmap`). Its MTP draft experts are Q4_0 and it
+measures 63 % draft acceptance against 59 % for the Q2_0 build used in the comparison
+(the Q2_0 comparison arm's draft, `tools/mtp_pack.py --experts q4_0` is how it is packed).
 
 ## The FP16 prompt-expert path on UD-IQ3_XXS (2026-11-18)
 
-The daily V100 service already sets `STRATA_PF_WMMA=1` (`service/strata-v100.service.d/96-prefill-performance.conf`).
+The published V100 profile already sets `STRATA_PF_WMMA=1` (`service/strata-v100.service.d/96-prefill-performance.conf`).
 That switch runs the prompt's expert products on the FP16 tensor cores (`gemm_iq_f16_grouped`: each weight
 superblock dequantized once into shared memory, FP16 activations, FP32 sums) instead of MMQ's dp4a kernels.
 IQ2_S / IQ3_XXS gate/up and IQ4_NL down are covered, which is what this pack holds, so the whole prompt path
 takes it.
 
-Measured on this rig, **A-B-A-B, two runs an arm**, one cold request per row through the engine's own `--serve`
+Measured on two V100-PCIE-16GB cards, **A-B-A-B, two runs an arm**, one cold request per row through the engine's own `--serve`
 protocol with exact token ids (`bench/run_v100_prefill.py`), production config plus the six service drop-ins,
 two V100-PCIE-16GB (GPU 0 Gen3 x4, GPU 1 x16), CUDA 12.8, `--layer-split 16`, `--pipeline-windows 2`:
 
@@ -79,12 +275,19 @@ goes with it: it stops allocating the MMQ-only prompt buffers the direct plan ne
 an 8,192-row chunk leaves about 420 MB more of the expert cache in VRAM. Whole-model, A-B-A-B, one
 engine start an arm: **+3.9/+4.8 % at 8,192, +2.0/+2.4 % at 32,768, +1.5/+1.8 % at 65,536, neutral
 at 2,048**, and every row's first generated token id matched across the four arms (the switch changes
-no arithmetic). The daily profile sets it since 2026-11-19; before that it was opt-in with a
+no arithmetic). The published profile sets it since 2026-11-19; before that it was opt-in with a
 component-only measurement.
+
+The Volta FP16 expert kernel skips tensor-core work for the padding-only
+16-row fragments at the end of an expert's routed rows. With 16 experts
+and about six routed rows per expert on two PCIe V100-16GB cards, the IQ2_S
+gate/up projection took 220 → 187 µs and IQ4_NL down took 130 → 112 µs.
+All 24 cross-build comparisons over four formats, three routed shapes and
+both cards were bitwise equal. These timings are for the kernel alone.
 
 ## Decode: what the window and its cap allow (2026-11-18)
 
-`STRATA_VERIFY_ECAP=16`, which the daily profile sets for about +11 % decode, also caps the window's
+`STRATA_VERIFY_ECAP=16`, which the published profile sets for about +11 % decode, also caps the window's
 length: the engine refuses a window where the cap would leave under one expert per draft row, and
 says so at start-up ("STRATA_VERIFY_ECAP=16 cannot serve a 8-token window: it keeps 6 of the tail's
 70 picks, under one expert for each of the 7 draft rows"). So with the cap on, `--spec 6` (a
@@ -92,7 +295,7 @@ says so at start-up ("STRATA_VERIFY_ECAP=16 cannot serve a 8-token window: it ke
 what lets a longer window start. A longer window is how sfnx gets 11 tokens a round on code edits
 (its n-gram drafts run 3-15 tokens), so the cap and the window length have to be chosen together.
 
-Measured on this rig (production profile, 3,000-token prompt, 192 greedy tokens, one engine start an
+Measured on two V100-PCIE-16GB cards (production profile, 3,000-token prompt, 192 greedy tokens, one engine start an
 arm; the run-to-run spread on a single sample is 15 %, so read the paired rows only):
 
 | arm | decode tok/s | windows offered |
@@ -138,7 +341,7 @@ runs, and no further decode can be bought there without a shorter window, which 
 
 ## Where a decode window's 22 ms goes (2026-11-18)
 
-`nsys` on the daily service (1,024-token prompt, 256 decoded tokens = 162 verify windows, UD-IQ3_XXS,
+`nsys` on the published service (1,024-token prompt, 256 decoded tokens = 162 verify windows, UD-IQ3_XXS,
 layer split 16), summed over both cards and divided by the window count. The two stages are serial, so
 every row is on the critical path:
 
@@ -162,6 +365,199 @@ a faster kernel pays in full but rebalancing the split pays nothing. The MoE dot
 run at 110-130 GB/s because IQ2_S / IQ3_XXS bit unpacking, not bandwidth, is their limit; that is the
 one place a kernel rewrite has a published 1.4-1.5x to claim
 ([1Cat-vLLM's paired IQ3_XXS reader](https://github.com/1CatAI/1Cat-vLLM/pull/966)).
+
+## The decode knob sweep found nothing, and where the 8-11 ms a token goes (2026-11-24)
+
+The published profile (UD-IQ3_XXS, layer split 16, `--spec 4 --spec-min-p 0.70`, `STRATA_VERIFY_ECAP=16`,
+`STRATA_ROUTE_RESIDENT=1`, the adaptive tier on, `STRATA_SPLIT_RING=192`) measured against one changed
+knob per arm, greedy, 3,000- and 20,000-token prompts, three fresh prompts a row, engine timings from
+`/metrics`, one engine start an arm. `STRATA_VERIFY_PROFILE=1` was on for the arms, which costs about
+10 %: the same production arm reads **79.5 / 80.0** tok/s with it off.
+
+| arm | decode 3K / 20K | prompt 3K / 20K |
+| --- | ---: | ---: |
+| production (split 16) | 71.2 / 71.3 | 1,029 / 2,028 |
+| `--layer-split 22` | **81.1 / 75.2** | 721 / 1,455 |
+| `--layer-split 24` | 64.7 / 76.2 | 628 / 1,279 |
+| `--adapt-every 100000` (static residency) | 57.9 / 57.8 | 1,025 / 2,025 |
+| `--pool-workers 11` | 63.3 / 71.3 | 988 / 2,005 |
+| `--pcie-mode dma` | 71.9 / 72.2 | 1,038 / 2,010 |
+| `--pcie-mode direct` (same prompt, paired) | +1 to +2 % | equal |
+
+Moving four layers to the x4 card buys decode and costs a third of the prompt read: on the agentic
+workload (30-50K-token prompts) the extra TTFT is larger than the decode gain, so 16 stays.
+The other direction is no better: splits 12 and 14 measured 73.4 / 78.1 and 72.5 / 76.2 tok/s decode
+(3K / 20K means of four, same prompts) against 74.6 / 83.1 at 16, and their prompt reads were equal. A
+smaller stage 0 is not a free lunch because the later stage's dense weights grow with its layer count:
+at split 10, stage 1 (layers 10-47) keeps only 1,693 expert slots (3.27 GiB) and the engine did not come
+up in time. 16 is the balance point on two V100-16GB cards, measured from both sides.
+Static residency costs 19 %: the adaptive tier is doing real work. More pool workers cost 11 % (the
+pool is not worker-limited). Neither PCIe mode moves decode outside noise. `--spec-min-p` 0.85 and 0.90
+are inside the spread at 3K and no better at 20K; 0.95 loses 22 % at 20K. The shipped profile is at
+its local optimum for this workload.
+
+Wider windows lose for the reason the cap exists: `--spec 6 --spec-min-p 0.30 --mtp-max-t 6` with
+`STRATA_VERIFY_ECAP=18` raised the window from T 2.3 to 4.8 and cut decode 14 % (28.2 -> 41.5 ms a
+window, 2.00 -> 2.56 tokens). Each draft row routes its own experts, so rows are not free at this
+hit rate; 0.70 is the right trim. `--pipeline-windows 2` is context-dependent: with
+`STRATA_PIPELINE_SWITCH` reading `pw=0` and `pw=2` on the same server, serial decode read
+80.0 against 72.4 tok/s at 3K, and the pipeline 78.6 against 70.2 at 20K - keep the pipeline for long
+conversations, which is the agentic workload.
+
+The window's own budget (production, profiling on): 28-31 ms for 2.0-3.4 tokens; stage 0 9.4-10.5 ms
+and stage 1 19.0-21.9 ms, the host blocked on the GPU 12-14 ms of that, 1.2-1.8 ms of host work, 0.3-1.2 ms
+of CPU expert compute, and 10-22 adaptive swaps a window. The pipeline cancelled 56 of its 88
+speculative windows in a short-context request (32 on the path): the whole-window guess fails more
+often than it holds at T 2-3, which is why the overlap was about 15 %.
+
+Where the ceiling is: the dense projections (`native_q6_k_mmvq` 12.1 % of the window, `native_mmvq_il`
+6.5 %, `b6_mmvq_rows` 5.8 %) already read their weights at roughly 800 GB/s, at the card's DRAM peak.
+The IQ3_XXS expert dots (`native_gu_fused` 7.6 % + `native_down_lds` 5.3 %, at 110-130 GB/s) and the
+hyper-connection read (about 160 GB/s, derived from its 6.5 MB matrix a layer) run 5-7x under it, and
+with the per-layer handshakes (`wait_flag_ge` 11.2 %) they are most of the rest of the window. A
+1.4-1.5x kernel rewrite there and a per-layer split (the second card sits idle about two thirds of a
+window; sfnx measured 1.5-2x for that on this box) are the two remaining levers. Nothing in the
+configuration space moves decode further.
+
+How a per-layer split would be built here, in the order the pieces have to land (each is its own
+change, with the existing parity tests as the gate):
+
+1. **Weights: no new pack format.** GGUF and native tensors are row-major by output row, so an output
+   split (qkv, gate/up, router, the LM head) is a contiguous row range and a K split (down, the output
+   projections, the hyper-connection read) is a block range inside every row: the kernels already carry
+   the row stride (`L.gu_row`, `L.up_off`), so a half-width read is a pointer and a grid change, not a
+   repack.
+2. **Decode window:** both cards run every layer on the same rows. The output-split parts need no
+   exchange; the K-split parts need one per-row sum, about 4 MiB a window in each direction (2.3 rows x
+   4096 floats x 48 layers x 2 B), which fits the existing pinned split ring and can be issued one layer
+   ahead, in the captured graph.
+3. **State:** K/V and attention split by head (each card keeps its heads' pages, the pool layout already
+   pages by position), the GDN recurrence split by head/state, the draft layer on the card that holds
+   the head.
+4. **What has to be rebuilt:** the stage graph (`stage_of(l)` becomes two half-stages per layer), weight
+   loading into row ranges, the resident plan and the expert cache's (layer, expert) indexing into
+   (layer, expert, half), and the checkpoint/session state per card. The `gr_parity`,
+   `native_expert_parity`, `mmvq_*` and `qsa_*` tests already compare against the plain paths at every
+   width, which is how each step can be proved before the next.
+
+That is a re-architecture of the window, not a switch; the measured 1.5-2x is what it buys.
+
+How close the decode kernels are to the cards' memory ceiling (one V100-PCIE-16GB, 175 W, probes in
+`/tmp`; the dense matvecs from `mmvq_graph_bench` at 4096 x 4096, two columns):
+
+| read | GB/s |
+| --- | ---: |
+| card peak, 16-byte `float4` streaming read | **889** |
+| the same bytes as 8-byte loads, contiguous | 879 |
+| one 210-byte block a warp, 8 bytes a lane (the kernel's own layout) | 707-740 |
+| `native_mmvq_il`: Q6_K / Q5_K / Q4_K / IQ4_XS | 479 / 509 / 464 / 454 |
+
+So the dense class is byte-bound at about 480 GB/s whatever the format (values a second differ 1.46x across
+the four, GB/s do not), the 210-byte block layout costs 20 %, and the loop itself another 32 % against the
+pattern's 707-740. The arithmetic is not the limit (dp4a stays under 5 % of the card's integer rate at these
+widths), so the remaining ~1.45x is in how the loop keeps weight loads in flight beside the activation
+reads. `ncu` would name the stall, but GPU counters need admin here (`ERR_NVGPUCTRPERM`).
+
+With counters (driver 580, `RmProfilingAdminOnly: 1`, so `sudo ncu`), the picture is instruction
+throughput, not latency:
+
+| kernel | DRAM | SM | L1 | registers | occupancy (cap / achieved) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `native_mmvq_il` Q6_K 4096x4096, 2 columns | 49.2 % | **55.1 %** | 47.6 % | 64 | 50 % / 43 % |
+| `native_gu_fused<18>`, 16 groups, half width | 51.8 % | **54.2 %** | - | 79 | 37.5 % / 30.2 % |
+| `native_down_lds<20>`, 16 groups, half width | 59.8 % | 59.7 % | - | 48 | 62.5 % / 50.7 % |
+
+Occupancy is not the lever: forcing `native_gu_fused` from 3 to 4 blocks an SM (64 registers) changed it
+by 2 % (100.1-100.8 against 100.5-104.3 us at the 16-group shape) and to 5 blocks (51 registers) made it
+**17 % slower** from spills; forcing `native_mmvq_il` to 6 or 4 blocks an SM left it at 28.7 us exactly.
+The dense kernel runs at SM 55 % / DRAM 49 %, so it is near its instruction rate, not waiting on memory:
+halving the instructions a weight byte costs is what the remaining 1.45x needs, and that means 16-byte
+loads with two lanes on each 210-byte block instead of 32 lanes over a 256-byte window. That changes which
+lane owns which values, hence the warp reduction's order, so it is a rounding-level change and has to be
+opt-in with its own tolerance gate rather than the bitwise `mmvq_il_parity`.
+
+The one alignment defect found, and what it is worth: a Q6_K block is 210 bytes (`Q6KBlock`, `alignof` 2), so every
+4-byte weight word is read by `load_int_b2` as **two u16 loads**. Copying the block to 212 bytes (4 x 53) makes every
+word one u32 load with the same bytes, so the result is bitwise; padding to 256 makes the block exactly a warp's
+32 x 8-byte window, so no read spills 46 bytes into the next block. A prototype (`Q6KBlock4`/`Q6KBlock16`,
+`Q6KPaddedTraits`, `native_mmvq_il_q6k_padded`, a padded mode in `mmvq_graph_bench`) measures, on two V100-16GB cards:
+
+| shape | raw | 212-byte copy | 256-byte copy |
+| --- | ---: | ---: | ---: |
+| 4096 x 4096, 2 columns | 28.7 us | 29.2 us (-1 %) | 29.1 us (-1 %) |
+| 4096 x 4096, 3 columns | 36.2 us | **33.1 us (+8.6 %)** | **32.4 us (+10 %)** |
+| 4096 x 4096, 4 columns | 41.7 us | **35.2 us (+15 %)** | **34.5 us (+17 %)** |
+| 4096 x 2048, 3 columns | 19.3 us | **17.4 us (+10 %)** | **16.7 us (+14 %)** |
+| 4096 x 2048, 4 columns | 23.7 us | **18.8 us (+21 %)** | **18.1 us (+24 %)** |
+
+Bitwise equal to the raw kernel at 2, 3 and 4 columns. It is not wired into the engine: Q6_K is 12 % of a decode
+window and this workload's windows sit at T ~2.3 (mostly 2 columns, where the copy is neutral), so the whole-model
+gain would be under 1 % against a padded copy in the dense loader and a routing rule at every call site. The
+prototype sits on `perf/q6k-padded-loads-20261125`.
+
+The per-launch cost model, measured with `mmvq_graph_bench` (Q6_K, 4096-wide, two columns, one launch a point):
+
+| matrix a launch covers | GB/s |
+| ---: | ---: |
+| 0.9 MB | 121 |
+| 1.7 MB | 219 |
+| 3.4 MB | 347 |
+| 6.9 MB | 421 |
+| 13.8 MB | 479 |
+| 27.5 MB | 516 |
+
+It fits `t = 4.1 us + bytes / 560 GB/s`: every launch carries about 4 us of fixed cost, and the marginal rate is
+560 GB/s. A decode window has ~473 launches (the table above), so the fixed cost is ~1.9 ms of its 22.3 ms, and a
+kernel under ~4 MB cannot beat ~350 GB/s however it is written. That is why the kernel-level work in this document
+(occupancy, hoisting, padded loads) moves so little, and why the remaining levers are structural: fuse the per-layer
+chains into fewer launches, or halve the work a launch covers by splitting each layer across the cards.
+
+The biggest single stall is also structural. `wait_flag_ge` is 2.5 ms of the window (87.7 launches), and
+`STRATA_VERIFY_DEVICE_PLAN` cannot remove it here: with `--pipeline-windows 2` every verifier is given
+`set_always_publish(true)` (generate.cpp, `if (pipe)`), and `device_plan_` requires `!always_publish_` - the device
+residency table may lag while windows are in flight. So the device plan is a no-op in the published profile, and dropping
+`waitA` needs either the pipeline (10 % at 20K) or the adaptive tier (19 %) - unless adaptation is paused inside a
+request so residency is static while its windows run.
+
+What that is worth, measured with the pipeline off (12 requests an arm, 3K and 20K, `ms a token`):
+
+| `--pipeline-windows` | device plan | ms/token |
+| --- | --- | ---: |
+| 0 | off | 15.31 |
+| 0 | on | **14.53 (-5.1 %)** |
+
+So the pairing costs about 5 %: the device plan is real, but it cannot run beside the pipeline without pausing the
+adaptive tier's swaps inside a request (the tier's table is what the plan reads, and it must not move while the
+window's plan is on the device). That trade was built and measured (`perf/device-plan-paused-adapt-20261125`, the
+tier's rounds moved to the request's end and the pipelined verifiers planning on the device instead of publishing):
+**14.5 against 13.3 ms a token over 12 requests an arm, i.e. 9 % slower**, and no residency mismatch was reported. The
+in-flight adaptation is worth more than the host round trip it would buy back, which is why every pipelined verifier
+publishes. Do not retry this pairing without a different way to keep the tier's table current.
+
+What a 2-way split actually costs, measured on one V100-16GB card (`mmvq_graph_bench` and the grouped
+expert timing, T 2-3, the pack's own widths; `0.5x` would be a perfect halving):
+
+| kernel class | shape | a part costs |
+| --- | --- | ---: |
+| dense output split, wide | Q6_K 4096 x 4096 -> 4096 x 2048 | 0.57x (T2), 0.53x (T3) |
+| dense output split, narrow | IQ4_NL 4096 x 1280 -> 4096 x 640 | 0.72x (T2), 0.70x (T3) |
+| dense K split, wide | Q6_K 2048 x 4096 -> 1024 x 4096 | 0.60x (T2), 0.60x (T3) |
+| dense K split, narrow | IQ4_NL 1280 x 4096 -> 640 x 4096 | 0.89x (T2), 0.86x (T3) |
+| grouped experts (16 groups x 3) | gate/up columns + down K | 0.59x |
+
+So the output splits are worth 1.4-1.9x and the narrow K splits almost nothing: at half width the
+kernel is latency-bound (IQ4_NL 640-wide reads at 147-160 GB/s against 253-284 at 1280). A composite over
+this window's mix lands nearer **1.4-1.6x** than 2x. Part 1 of the kernel work (gate/up column blocks and
+the down K range) is in `src/kernels/cuda/iq_kernels.cu` with its parity in `native_expert_parity`.
+
+`STRATA_HC_V100=1` (the opt-in K-split hyper-connection read, which reads the down matrix once for a
+window) used to hang a two-card decode window: 43 tokens at 1-4 tok/s, then `verify: timed out at layer 17 ... the GPU
+did not finish within 5 s (#267)`. The hang is the *fused* variant's grid-wide spin, which needs all 160
+blocks resident and breaks when the drafter or the forked shared expert shares the card; the fused read is
+now opt-in (`STRATA_HC_V100_FUSED=1`, off by default) and the two-launch read has no barrier. Measured with
+it on (15 requests an arm, 192 greedy tokens, 3K and 20K prompts): the HC down kernels 1.61 -> 1.22 ms a
+window and the window 32.4 -> 31.5 ms (ms/token 15.9 -> 15.1), the rounding difference at relative RMS 2e-7.
+The published service enables it in `99-hc-v100.conf` with `STRATA_HC_V100_FUSED=0`.
 
 ## Suffix lookup index reset (2026-11-18)
 
@@ -268,7 +664,7 @@ With `--kv-resident`, the prompt appends to its GPU staging pool, then copies
 the new blocks to pinned RAM by DMA instead of writing RAM from the GPU kernel.
 It covers INT8, FP16 and Q4_0 KV. Hybrid K8V4 keeps its existing writer.
 Leave the switch unset or set it to `0` for the old path.
-The engine default and the daily service profile are unchanged.
+The engine default and the published service profile are unchanged.
 
 Measured on two V100-PCIE-16GB cards at 175 W, CUDA 12.8, Ryzen 5 3600
 and 94 GiB RAM. For one layer's 8,192-token INT8 append, including the
@@ -283,7 +679,7 @@ All host bytes matched at 512, 2,048 and 8,192 tokens on both cards.
 The streaming parity test also checks partial pages and rejected-tail rewrites.
 These are **component gains, not whole-model speedups**. Real-source HTTP
 prompts of 2,048, 9,436 and 29,728 tokens showed no consistent prefill gain.
-The daily `--kv-grow` configuration does not use this path.
+The published `--kv-grow` configuration does not use this path.
 
 ## Exact tiled prompt scoring (2026-11-14)
 
@@ -293,7 +689,7 @@ On a V100-PCIE-16GB at 175 W (CUDA 12.8.93), 256-query scorer medians
 improved from 0.825/3.527/5.631 ms to 0.659/2.489/3.916 ms at
 32K/131K/200K live cells. Each arm had six samples of 20 repetitions.
 All 138,898,872 parity scores matched bit for bit; both scorer CTests passed.
-These are component gains, not model-throughput gains. The daily profile's
+These are component gains, not model-throughput gains. The published profile's
 `STRATA_SELECT_SIMT=1` bypasses this route and remains faster.
 `STRATA_SCORES_THREAD=1` also keeps precedence. The switch defaults off.
 
@@ -345,7 +741,7 @@ parity is not a model-quality benchmark. All runs are retained in
 [`v100-cat-topk-2026-11-12.json`](../benchmarks/v100-cat-topk-2026-11-12.json).
 
 The other proposed port, [1Cat #1172](https://github.com/1CatAI/1Cat-vLLM/pull/1172),
-already exists here: both the Volta BF16 and daily Q8 HC paths compute
+already exists here: both the Volta BF16 and Q8 HC paths compute
 the squared-norm work inside the down projection. The existing HC
 benchmark passed, with matching Q8 hashes across its normal and TSUM
 implementations. No duplicate fusion or new HC flag was added.
@@ -373,7 +769,7 @@ This is not the earlier resident-budget, text-only benchmark.
 | After port, HC_Q8 enabled | 4864 | 3507 | 8371 |
 
 The port recovers 430 slots, about 1.1 GiB across both cards, compared
-with the old HC_Q8 path. Against the daily BF16 path, enabling the corrected
+with the old HC_Q8 path. Against the BF16 path, enabling the corrected
 option adds 139 slots, about 0.36 GiB. These are startup capacities;
 elastic KV takes slots back as the context grows.
 
@@ -399,7 +795,7 @@ The standalone PR build was then restarted and exercised at all three
 lengths. Both GPUs grew KV from 16384 to 40960 cells. A following red
 image answered `Red`; a `get_weather` call requested Paris and its
 tool-result follow-up answered `17°C`. The private API key was preserved.
-The daily service keeps HC_Q8 enabled in its private configuration.
+The published service keeps HC_Q8 enabled in its private configuration.
 CUDA sm_70 and the full HIP gfx1100 engine now build. QPN2's NVIDIA-only
 `mma.sync` helper is guarded by the same CUDA device check as its caller;
 HIP reports QPN2 unsupported and uses the native expert path. Linked
@@ -422,7 +818,7 @@ These were not measured as improvements on this deployment.
 
 [Upstream #5002](https://github.com/Niko1221/Strata/pull/5002), dual
 data-parallel prefill, was ported to a separate experimental branch and
-compiled for CUDA. With the daily profile it reported
+compiled for CUDA. With the published profile it reported
 `STRATA_DP_PREFILL is off`: it requires streamed host KV, not elastic
 GPU KV. The port also lacked conversation checkpoint saving on that path.
 It was not published or enabled. No DP speed comparison is claimed.
@@ -488,14 +884,14 @@ The engine used split 16, two pipeline windows, MTP 4 with minimum probability
   from [PR #4039](https://github.com/Niko1221/Strata/pull/4039):
   reuse group-sized GU/H/Hq buffers on an all-MMQ prompt plan. Set
   `STRATA_PF_GROUP_SCRATCH=1 STRATA_PF_WMMA=0`, alongside the trellis
-  and HC options above. The daily WMMA override is arithmetically inert
+  and HC options above. The WMMA override is arithmetically inert
   on this all-trellis pack but otherwise prevents the smaller allocation.
   Fallback, direct WMMA, compact, peer and helper plans are guarded;
   the existing layouts remain in use when the option is off.
 - [Upstream PR #4625](https://github.com/Niko1221/Strata/pull/4625):
   when `STRATA_POOL_SPIN_US=0`, sleep without first doing 1024 pauses.
   The build guard enables this only for Linux CPU/CUDA, not HIP or SYCL.
-  This is an optional CPU-cost saving, not a change to the daily value 100.
+  This is an optional CPU-cost saving, not a change to the default value 100.
 
 | Measurement | Before | With the relevant change |
 | --- | ---: | ---: |
@@ -565,10 +961,10 @@ interleaved old/new runs. Wall time was about 1.06 seconds in every arm.
 | `STRATA_POOL_SPIN_US` | Old loop CPU time | Ported loop CPU time |
 | --- | ---: | ---: |
 | 0 | 139.8 ms | 46.2 ms |
-| 100, daily setting | 580.8 ms | 588.7 ms |
+| 100, default setting | 580.8 ms | 588.7 ms |
 
 The zero-spin result is a park-cost microbenchmark, not an inference-speed
-claim. It does not show a saving at 100; the daily setting was left alone.
+claim. It does not show a saving at 100; the default setting was left alone.
 
 ### Recent upstream PRs and rejected experiments
 
@@ -588,7 +984,7 @@ Open PRs created or updated since October 29 were also checked:
   `mtp.bind_bytes` on the drafter's stage.
 - [#4928](https://github.com/Niko1221/Strata/pull/4928), long lookup windows,
   requires the absent long-window verifier/drafter changes and excludes
-  the daily two-window pipeline. It was not hardware-tested or ported.
+  the published two-window pipeline. It was not hardware-tested or ported.
 - [#5149](https://github.com/Niko1221/Strata/pull/5149), the drafter-prefill
   deadlock, concerns a stage-0 drafter. This V100 profile keeps its drafter
   on the last card; stage-0 placement was already measured slower here.
@@ -616,7 +1012,7 @@ Open PRs created or updated since October 29 were also checked:
   ([#5002](https://github.com/Niko1221/Strata/pull/5002)) really activated,
   but were slower. A final matched, resident-KV 32K chat check took
   18,749.3 ms with it off and 22,859.2 ms on. This also requires dropping
-  the daily KV-grow setting. It was removed, not installed.
+  the KV-grow setting. It was removed, not installed.
 - WDDM submission optimizations, newer-architecture kernels, and unrelated
   model engines were not ported. PLE RAM/mmap compaction and copy-stream
   changes require IQ4_NL; this model's PLE table is Q8_0.
@@ -655,7 +1051,7 @@ Prompt and conversation caches were
 disabled for cold timing; the model, GPU order and remaining service
 arguments/environment were preserved.
 
-The daily service was restarted with its original installed engine and
+The published service was restarted with its original installed engine and
 settings; its authenticated HTTP arithmetic smoke returned `17`.
 No candidate engine or new settings were installed into the live service.
 
@@ -756,6 +1152,13 @@ measurement). The Volta defaults table now selects this master setting.
 The individual settings `STRATA_MMVQ_IL`, `STRATA_EXP_MODE`, and
 `STRATA_GR_FAST` take precedence. Set `STRATA_SM70_TABLE=0` to select
 the previous decode path explicitly.
+
+On Volta, mode 8 applies the signs to packed IQ2 and IQ3 codebook bytes before
+the integer dot. On two PCIe V100-16GB cards with UD-IQ3_XXS, at 16 expert
+groups and three rows per group, the isolated gate/up kernel took 57.75 →
+49.20 µs on an IQ2_S layer and 63.05 → 51.75 µs on an IQ3_XXS layer. All 36
+cross-build layer, shape and GPU comparisons were bitwise equal. These are
+isolated kernel timings, not model throughput.
 
 The Volta defaults also select `STRATA_DEQUANT_WIDE=1`. This setting uses
 the existing vector-store dequantization kernels. The CUDA parity test
@@ -888,7 +1291,7 @@ A decode rate of about 70 tok/s against a bandwidth floor of roughly 10 ms per w
 bandwidth problem: it is these three waits, and the PCIe traffic behind `waitB` (about 82 MiB
 per window for the missed experts, plus about 45 MiB for the adaptive tier's swaps).
 
-The candidates measured on this rig did not move it: upstream's six- and thirteen-switch Volta
+The candidates measured on the V100 cards did not move it: upstream's six- and thirteen-switch Volta
 stacks, `--pcie-mode dma` (worse: the DMA's landing signal is a host callback, and the callback's
 latency on a six-core host is larger than the copy it waits for), `--pcie-frac 0`,
 `--pool-workers 10`, `--adapt-swaps 24`, `--adapt-every 8` and `--adapt-every 0` were all
@@ -1236,7 +1639,7 @@ lean-off control read those prompts in 5279.2 and 14363.2 ms.
 Decode at 8K was 121.7 tok/s on versus 119.7 off, but the two
 2K samples were slower with lean buffers (80.0/118.6 versus
 101.5/122.8 tok/s). One 32K control ended at EOS after 440 tokens.
-Keep this option off for the daily service until its short-prompt
+Keep this option off for the published service until its short-prompt
 decode tradeoff is acceptable for the workload. It is a measured
 long-prefill option, not a general speed default.
 
@@ -1249,7 +1652,7 @@ Do not interpret either prefill improvement as an equal decode gain.
 
 The [measurement rows](../benchmarks/v100-prefill-2026-10-25.json)
 include binary and prompt hashes, decode lengths, and acceptance counts.
-The harness kept the daily spec-4 and 750-MiB reserve rather than its
+The harness kept the published spec-4 and 750-MiB reserve rather than its
 strict spec-8/700-MiB profile. Prompt reuse was disabled.
 A threaded short-chunk copy issuer was also built and measured; it
 gave no gain and was removed. CUDA sm_70 built and ran. The full HIP
@@ -1272,7 +1675,7 @@ and use a separate `--out` and `--arm-label` for each restart.
 
 ## Tiled prompt selection
 
-The daily two-V100 profile selects `STRATA_SELECT_SIMT=1`.
+The published two-V100 profile selects `STRATA_SELECT_SIMT=1`.
 On pre-sm_80 CUDA cards this uses a tiled FP32 scorer for prompt
 attention selection instead of the older warp scorer. The engine
 default stays unchanged; `STRATA_SELECT_SIMT=0` keeps the warp scorer.
@@ -1439,14 +1842,14 @@ so a cap there would drop real experts with no draft to save.
 
 The cap only acts when the window's tail is longer than `N-K`: the keep list is token 0's K picks plus the best
 `N-K` tail entries, so a window with `N-K` tail entries or fewer loses nothing. The window's width is not fixed;
-`--spec-min-p` trims it per token. The daily service, which samples at temperature 1.0, offers `avg T` 1.82, 1.84
+`--spec-min-p` trims it per token. The published service, which samples at temperature 1.0, offers `avg T` 1.82, 1.84
 and 2.01 over three 512-token requests, so with K=10 the tail holds 8-10 entries and `N=20` is a no-op there.
 Choose `N` from the workload's measured `avg T`. At that width on the live service, `N=16` gave +11.5 % and
 +11.5 % in two drift-paired comparisons of four 32K requests each (the two control arms drifted 8 % apart, and the
 pooled medians move +2.8 %, so the error bar is wide).
 
-Measured on 2026-10-29 on the two-V100 rig below: IQ3_S, INT8 KV, 524288-token capacity, split 16,
-spec 4, pipeline windows 2, the daily service environment, one fresh server per arm, the same binary.
+Measured on 2026-10-29 on the two V100 cards below: IQ3_S, INT8 KV, 524288-token capacity, split 16,
+spec 4, pipeline windows 2, the published service environment, one fresh server per arm, the same binary.
 
 End to end, three independent 32K prompts per arm and 512 greedy tokens each
 (`bench/run_v100_prefill.py`, `temperature=0`):
@@ -1481,6 +1884,49 @@ The prompt path does not move with the driver knobs either: a 32K read measured 
 14259 and 14263 ms with `CUDA_SCALE_LAUNCH_QUEUES=4x` and `CUDA_DEVICE_MAX_CONNECTIONS=32`, which is
 the run-to-run spread.
 
+## One batch per native CPU layer call (`STRATA_POOL_DEP`, 2026-11-21)
+
+A native CPU layer call (`ExpertPool::run_split_multi_native`) runs in two row phases: every expert's gate/up row
+range, a barrier, the intermediate quantization on the submitting thread, then every expert's down row range. The
+call therefore costs its slowest gate/up range plus its slowest down range, and no expert's down rows can start while
+another expert's gate/up rows are still running. From upstream 0.1.63 (its `STRATA_POOL_DEP`, bit-exact by the
+author's 20-repetition check): `STRATA_POOL_DEP=1` publishes the call as one batch instead. The gate/up ranges go
+first, then the down ranges; a down range waits only for its own expert's gate/up ranges (a per-expert counter), and
+the first worker that reaches that expert quantizes its intermediate once while the others wait on a flag. The same
+kernels compute the same rows from the same bytes, so the outputs are the two-phase batch's bits: `pool_tasks_test`
+now compares both paths against the two-phase reference at 1 and 3 workers, the host worker on and off, seven task
+counts and a 97-expert batch boundary (336 bitwise comparisons, passing with the switch set and unset). The engine
+prints one line at start-up when the switch is on.
+
+Measured on two V100-PCIE-16GB cards, UD-IQ3_XXS, the published profile's environment, one engine start an arm, the
+arms interleaved A-B-A-B (`bench/run_v100_prefill.py --chain --chain-prefix 8192
+--chain-diffs 0,256,512,1024,2048 --chain-rounds 2 --max-new 32`). The prefix turn reads 8,192 tokens in one chunk;
+the CPU share is off at or above `STRATA_PREFILL_STREAM_MIN=6144`, so the switch cannot act there. The follow-up
+turns read 257 to 2,049 new tokens, which is the agentic shape.
+
+| read tokens | prompt_ms, two-phase | prompt_ms, `STRATA_POOL_DEP=1` | change |
+| ---: | ---: | ---: | ---: |
+| 257 | 731.5 | 728.6 | -0.4 % |
+| 513 | 1,023.0 | 1,007.9 | -1.5 % |
+| 1,025 | 1,396.3 | 1,341.5 | -3.9 % |
+| 2,049 | 1,916.7 | 1,894.0 | -1.2 % |
+| 8,192 (prefix, CPU share off) | 5,581 / 5,590 | 5,543 / 5,538 | -0.7 % (drift) |
+
+Each row is the mean of four samples (two rounds in each of two starts an arm). Pooled over the 16 paired diff
+turns, prompt_ms is 1.76 % lower (sd 2.61, se 0.65, t = 2.7); in prompt throughput the 1,025-token read goes from
+735 to 766 tok/s. Decode over the same turns does not move within noise (means 66.2 against 66.9 tok/s, 12 samples an
+arm at 32 tokens, a sample's own spread about 10 %). Cold 2K and 4K reads without reuse measured -0.3 % and -1.0 %
+over two pairs, inside the run-to-run drift.
+
+Adopted in `service/strata-v100.service.d/96-prefill-performance.conf`.
+
+Limits: one hardware configuration, one quant, one workload, and a small effect. The gain is bounded by the CPU share's part of a
+short read; a read at or above the 6,144-row stream floor cannot use it. The samples are 32-token replies, so the
+decode comparison only rules out a change larger than about 5 %. Greedy text is not an equality test on this hardware:
+two starts of the *same* setting matched on 2 of 7 greedy turns (7 turns, 64 tokens each), and so did two starts that
+differ in this switch, because whether a swapped-in expert runs on the GPU or the CPU (whose arithmetic rounds
+differently) follows the copy's timing (#463). The bitwise comparison inside the pool is the exactness evidence.
+
 ## More opt-in switches (CUDA 12 experimental build)
 
 Unless stated below, these switches are off by default. The sm_70 table sets `STRATA_PF_WMMA2=1`; each switch was
@@ -1513,3 +1959,64 @@ for measured gains, fixed settings, and numerical checks.
 | `STRATA_Q8_GATHER_WIDE=0` | turns off the 8-wide int8 KV gather (#1095) that the experimental build uses below compute capability 7.5 | +11% on the gather kernel |
 | `STRATA_GDN_REC_WARP=2` | Select the chain-split DeltaNet recurrence explicitly. `1` selects the sync-free control. The fork's normal dispatch already uses `STRATA_GDN_REC_FAST` on Volta. For the original pipelined control, set both `STRATA_GDN_REC_WARP=0` and `STRATA_GDN_REC_FAST=0`. `STRATA_GDN_CHUNK=1` selects the chunked path. | Contributor: +6-9% on the recurrence; not a new gain over this fork |
 | `STRATA_VERIFY_ECAP=N` | Caps the verify window's expert set: token 0 keeps all K picks, the tail keeps the top `N-K` by weight, and a dropped pick joins a kept expert at weight 0. Opt-in, decode windows only. It changes the output. A cap under one entry per draft row (`N < K + spec - 1`, `spec` being the draft window after the suffix/lookup adjustment) is refused at start-up; under two per row the engine warns. | 32K decode, three paired prompts of 512 greedy tokens: +17.7 % at `N=20` and +16.2 % at `N=16`. 2.49 -> 2.81 and 3.24 tokens/window at a flat ms/window. Prompt unchanged. |
+
+## Selected upstream 0.2.29 Qwen4 ports (2026-12-09)
+
+Upstream's 0.2.29 release carries a large Qwen4 speed programme. Most of it targets Blackwell
+(`m16n8k32`, DFlash2, cp.async GDN, 64-row verify windows) or HIP / SYCL / Metal, none of which an
+`sm_70` build can use. This port takes the CUDA parts of upstream `a389331b9` (the qwen4-opt work
+originally from alesha-pro/Strata `0d42d69f1a`) that the fork's own Qwen4 decode profile called out
+as missing: the fused 256 x 8 router and the 2048-wide BF16 reads. The fork's q4_lite CMake guard
+already defined `STRATA_Q4_OPT`; the header and its consumers were absent, so they are added here.
+Every change is compiled only for the q4_lite CUDA geometry: other builds keep the text they had.
+
+| Port | Upstream code | Effect / guard |
+| --- | --- | --- |
+| 2048-wide BF16 GEMV and GDN a/b unrolls | `a389331b9`, `native_bf16.cu` + `verify_kernels.cu` | Constant trip counts for the q4_lite width; the FMAs are in the old order, so the arithmetic is bit-for-bit the same. Compile-time only; the A/B switch cannot turn these off. |
+| Fast 256 x 8 router on the logits | `a389331b9`, `native_router.cu`, `layer.cpp`, `mtp.cpp`, `verify.cpp` | Eight `expf` calls instead of 256; picks the same experts. Weights differ within fp32 rounding, so this is the lossy part and it follows `q4_router_fast()` (`STRATA_Q4_OPT=1`, shape 256/8). |
+| Router and all-resident plan in one launch; one-warp resident plan | `a389331b9`, `verify_kernels.cu` | The fused plan runs only when every routed expert is resident and the device reports compute capability 7 or newer (`__match_any_sync`). The one-warp plan replaces the 128-thread plan for up to 32 entries; otherwise the old kernel runs. |
+| Shared-expert gate row in the router GEMV launch | `a389331b9`, `native_bf16.cu`, `verify.cpp` | One extra CTA for a 1..4 row window under `STRATA_LFUSE`; bitwise the separate launch. |
+| One-token decode windows with no drafter | `a389331b9`, `generate.cpp` | The native-pack path skips verifying a window of empty drafts; a suffix/lookup draft can still widen it. `STRATA_Q4_NO_DRAFT_T1=0` restores the old windows. This is the largest measured 2K-prompt win here; decode was mixed, so see the measurement below before enabling it on a different workload. |
+
+`STRATA_Q4_OPT=0` restores the old host-side routing, planning and window paths in the same binary.
+It does not change the bitwise unrolls. The fused router is deliberately **not** used by the 512/10
+Flash-Next geometry or for Qwen3.6's 256/8 kernel.
+
+Reviewed and not taken: the Blackwell Wave-2 / DFlash2 / `m16n8k32` commits, the HIP / SYCL / Metal
+tiers, upstream's Q4_K i8 down type (this fork has no equivalent `i8_d_type` path), the `kMaxBatch`
+raise (the fused MoE path it serves is gated to sm_80+ here), and upstream's QFUSE one-token
+self-commit correction (the fork's `commit()` has different gating; changing it here would be a
+separate behavioural change).
+
+### Before/after A/B on the removed slow profile (diagnostic)
+
+One Tesla V100-PCIE-16GB, Qwen4-35B-A3B UD-Q4_K_S, int8 KV, the **removed** slow local
+`qwen4-win.json` settings (`--prefill 2048`, `--short-read 98304`, 3,000 expert slots,
+prompt/conversation caches off), `bench/run_v100_prefill.py`, one cold request per size, 32 greedy
+tokens, cooldown to 70 C before each request. This is not the batched profile used for current
+speeds; both arms used identical prompts and settings. The baseline was the pre-port `strata.exe`
+(`sha256 1d21b08f…`) and the ported arm `b60532ba…`, built with CUDA 12.6 for `compute_70/sm_70`.
+
+| Prompt tokens | Baseline prompt ms | Ported prompt ms | Speed-up | Baseline decode tok/s | Ported decode tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 42,040.5 | 23,192.4 | 1.81x | 43.4 | 40.4 |
+| 8,192 | 81,767.4 | 62,025.5 | 1.32x | 50.8 | 54.4 |
+| 32,768 | 285,538.0 | 223,466.3 | 1.28x | 52.9 | 50.0 |
+
+Prompt rates went 48.7 -> 88.3, 100.2 -> 132.1 and 114.8 -> 146.6 tokens/s. Decode is **not** an
+established gain: it is down at 2K and 32K and up at 8K in this single run. GPU mean temperatures
+were 71-81 C; the 32K rows saw thermal-slowdown samples in both arms (39 baseline, 30 ported).
+
+A diagnostic rerun with `STRATA_Q4_NO_DRAFT_T1=0` took 42,337 ms and 81,343 ms on the 2K and 8K
+prompts (32K: 250,025 ms): the 2K/8K gains come from the window change, while the 32K gain survives
+without it and comes from the kernel ports. No repeats were taken, so treat the 1.28-1.32x rows
+as directional.
+
+The faster router rounds its eight weights differently, so greedy output is not guaranteed to be
+identical: the 2K request's first token changed (16 -> 15), while 8K and 32K kept their first token
+but diverged later. All requests completed with `finish=length` and no errors. Raw rows are in
+`bench/results/q4opt-ab-{baseline,candidate}/result-*.json`.
+
+For current absolute speeds on this card at PCIe 3.0 x16 with the batched profile, see the
+[9 December 64K sweep](../benchmarks/2026-12-09-qwen4-v100-x16-64k.md): 1,569 / 2,944 / 3,031 /
+2,885 prompt tokens/s at 2K / 8K / 32K / 64K, with 85-102 tokens/s decode on short greedy replies.

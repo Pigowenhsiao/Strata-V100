@@ -65,14 +65,53 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
+# Inkling's GGUFs use different names for the same o200k tokenizer.
+INKLING_PRE_TYPES = ("gpt-4o", "inkling", "inkling2")
+O200K_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+# Hy4's pre-tokenizer applies three isolated splits in order, retaining unmatched spans.
+class _Hy4Splits:
+    stages = tuple(regex.compile(p) for p in (
+        r"\p{N}{1,3}",
+        r"[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+        r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+        r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+    ))
+
+    def findall(self, text: str) -> list[str]:
+        pieces = [text] if text else []
+        for pattern in self.stages:
+            parts = []
+            for piece in pieces:
+                pos = 0
+                for match in pattern.finditer(piece):
+                    if match.start() > pos:
+                        parts.append(piece[pos:match.start()])
+                    parts.append(match.group())
+                    pos = match.end()
+                if pos < len(piece):
+                    parts.append(piece[pos:])
+            pieces = parts
+        return pieces
+
 
 class Tokenizer:
     def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None,
-                 pre: str = "qwen35", special_ids: dict[str, int] | None = None):
+                 pre: str = "qwen35", special_ids: dict[str, int] | None = None,
+                 aliases: dict[int, str] | None = None):
         self.tokens = tokens
         self.pre = pre
         self.token_types = token_types
         self.special_ids = special_ids or {}
+        self.aliases = aliases or {}
         self.ids = {t: i for i, t in enumerate(tokens)}
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
@@ -88,7 +127,13 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(QWEN35_PATTERN)
+        # Qwen4's `qwen4` pre-tokenizer is qwen35's split rule with ignore_merges on (llama.cpp maps both to
+        # LLAMA_VOCAB_PRE_TYPE_QWEN35 and sets ignore_merges from the name), so it takes QWEN35_PATTERN.
+        self._ignore_merges = pre in INKLING_PRE_TYPES or pre == "qwen4"
+        if pre == "hy_v4":
+            self._re = _Hy4Splits()
+        else:
+            self._re = regex.compile(O200K_PATTERN if pre in INKLING_PRE_TYPES else QWEN35_PATTERN)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
@@ -227,12 +272,16 @@ class Tokenizer:
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                got = []
-                for tok in self._bpe(mapped):
-                    i = self.ids.get(tok)
-                    if i is None:
-                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                    got.append(i)
+                whole = self.ids.get(mapped) if self._ignore_merges else None
+                if whole is not None:
+                    got = [whole]
+                else:
+                    got = []
+                    for tok in self._bpe(mapped):
+                        i = self.ids.get(tok)
+                        if i is None:
+                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                        got.append(i)
                 if len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)
@@ -304,6 +353,10 @@ class Tokenizer:
         if b is None:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
+            alias = self.aliases.get(i)
+            if alias is not None or (self.pre == "hy_v4" and self.token_types and self.token_types[i] in (3, 4)):
+                b = cache[i] = (self.tokens[i] if alias is None else alias).encode("utf-8")
+                return b
             raw = bytearray()
             for ch in self.tokens[i]:
                 v = UNICODE_TO_BYTE.get(ch)
@@ -437,8 +490,9 @@ def extract(gguf_path, out_dir) -> dict:
         "add_bos_token": False,
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": QWEN35_PATTERN,
-        "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        "pre_pattern": O200K_PATTERN if tk.pre in INKLING_PRE_TYPES else QWEN35_PATTERN,
+        "pre_pattern_source": ("GPT-4o o200k" if tk.pre in INKLING_PRE_TYPES else
+                               ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"),
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in

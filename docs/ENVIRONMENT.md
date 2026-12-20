@@ -267,7 +267,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | Variable | Default | Description |
 |---|---|---|
 | `STRATA_PCIE_AUTO_CANON` | off | canonicalize the PCIe window automatically (opt-in on Windows) |
-| `STRATA_PCIE_AUTO_SPLIT` | off | refine a layer split's shares from each stage's probed link (HIP) |
+| `STRATA_PCIE_AUTO_SPLIT` | off | refine a layer split's shares from each stage's probed link and the pool's measured speed (CUDA and HIP); a later stage's share is recomputed whenever a reading lands, even when the first stage's own share does not move |
 | `STRATA_PCIE_BALANCE` | off | take the expert count from measured CPU and GPU costs |
 | `STRATA_PCIE_FRAC_DEFAULT` | engine default (share form) | default PCIe share of the expert cache; `auto` refines it |
 | `STRATA_PCIE_MIN1` | off | give 1-2 misses per layer at least one slot on the PCIe lane |
@@ -481,6 +481,8 @@ absent variable as enabled. `engine default` means a value the code computes.
 | `STRATA_QFUSE` | architecture table (gfx1151) | activation q8_1 images written by their producers |
 | `STRATA_QFUSE_HC` | architecture table (gfx12) | only the hyper-connection read writes its consumer's image |
 | `STRATA_QFUSE_HC_LOCAL` | on | the 32-column up kernel under `STRATA_QFUSE_HC`; `0` restores the atomic-tail kernel |
+| `STRATA_HC_V100` | off | `experimental`, sm_70 only. `1` reads the hyper-connection down matrix once per window (K-split). Rounding changes can produce different greedy answers. |
+| `STRATA_HC_V100_FUSED` | off | under `STRATA_HC_V100=1`: `1` runs down and up in one launch for windows of 6 tokens or fewer. It ends in a grid-wide spin that needs all 160 blocks resident, so it can hang a window when another stream runs on the same card (the MTP drafter, the forked shared expert); `0` keeps the two launches, which have no such barrier |
 | `STRATA_MMVQ_IL` | on | the interleaved mmvq kernels; `0` keeps native_mmvq's multi-column kernels |
 | `STRATA_MMVQ_IL_ROWS` | engine default | row table of the interleaved mmvq |
 | `STRATA_MMVQ_IL_120` | engine default | `0` gives a 12.0 card the shared table again |
@@ -540,6 +542,7 @@ absent variable as enabled. `engine default` means a value the code computes.
 | Variable | Default | Description |
 |---|---|---|
 | `STRATA_POOL_SPIN_US` | 20000 (20 ms) | spin before a pool worker sleeps; `0` sleeps at once |
+| `STRATA_POOL_DEP` | off (`1` turns it on) | one batch per native CPU layer call: a down row range waits only for its own expert's gate/up ranges instead of the phase barrier, and the first worker there quantizes that expert's intermediate once. Bit-exact. Measured with `--max-new` A/B (see [NVIDIA_V100.md](NVIDIA_V100.md)) |
 | `STRATA_POOL_TRACE` | off | print who waits on the expert pool |
 | `STRATA_POOL_UMWAIT` | off | use `WAITPKG` waits in the pool (Intel) |
 | `STRATA_POOL_UMWAIT_C02` | 1 | C0.2 wait form; `1` takes it, any other value keeps the plain spin |
@@ -713,6 +716,33 @@ read them.
 | `STRATA_GDN_REC_HEADS` | off | the one-block-per-head recurrence kernel (A/B) |
 | `STRATA_GDN_REC_WARP` | engine default | `1` selects the sync-free bit-exact recurrence |
 | `STRATA_GDN_XE` | engine default (on for Alchemist) | `0` off, `1` on any Intel GPU |
+
+### Hy4-Flash engine
+
+The `strata-hy4` engine (opt-in, `-DSTRATA_BUILD_HY4=ON`) has its own switches. Only the ones with a
+documented measurement are listed; the rest in `src/hy4/` and `src/ds4/` are experiment and debug arms.
+See [NVIDIA_V100.md](NVIDIA_V100.md#hy4-flash-maya-s).
+
+| Variable | Default | Description |
+|---|---|---|
+| `--route-resident` | 0 | a probability bonus for an expert that holds a VRAM slot, before the top 16 picks; `0` is the model's own routing. `0.04`-`0.15` is the conservative range |
+| `--route-skip` | 0 | a pick at 0-based rank R or later that is on the CPU lane gets weight 0 (the first R picks are kept; the sum is not renormalised) |
+| `--route-skip-draft` | 0 | `--route-skip`'s rank for the speculative rows of a window only (row 0 is the real token) |
+| `HY4_SCRATCH_BORROW` | off | a long prompt temporarily lends its expert slots from the decode tier |
+| `HY4_SCRATCH_BORROW_CHUNK` | engine default | the borrow granularity; 4096 was the measured setting with `--chunk 1024` (one run each) |
+| `HY4_STAGE2` | on | `0` keeps the serial streamed-expert passes instead of the two-half copy/sets overlap |
+| `HY4_MTP_EAGER` | off | an eager MTP draft; neutral in the published measurements |
+| `HY4_GEMV_OLD` | off | the earlier GEMV path |
+| `MAYA_DS4_NO_TC` | off | `1` keeps the grouped expert GEMM off the tensor cores (25 % slower) |
+| `DS4_IQ_TC_RM` | engine default | `2` gives a block's rows 2 x 64 for sets whose busiest expert has more than 64 rows |
+| `MAYA_DS4_NO_LIGHT`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_EXPERT_MMQ`, `DS4_IQ_RP`, `DS4_IQ_AHEAD` | engine default | prompt-path arms; neutral in the published V100 measurements |
+
+### Inkling 2 Mini engines
+
+`strata-ik2` (opt-in, `-DSTRATA_INKLING2=ON`) carries its own `IK2_*` switches for the attention tile,
+the expert split, the CPU lane and the drafter; the defaults are the profile measured on V100. See
+[INKLING2_V100.md](INKLING2_V100.md). The same CMake option also builds `strata-inkling2`, the upstream
+Inkling 2 path.
 
 ### Qwen3.6 engine
 
